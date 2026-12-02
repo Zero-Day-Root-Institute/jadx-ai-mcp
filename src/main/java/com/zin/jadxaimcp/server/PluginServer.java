@@ -1,5 +1,10 @@
 package com.zin.jadxaimcp.server;
 
+import java.net.Inet6Address;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.nio.channels.ServerSocketChannel;
+
 import io.javalin.Javalin;
 import jadx.gui.ui.MainWindow;
 import org.slf4j.Logger;
@@ -15,17 +20,29 @@ public class PluginServer {
     private static final String JVM_SERVER_KEY = "jadx-ai-mcp-server-channel";
     private final MainWindow mainWindow;
     private final int port;
+    private final String bindHost;
     private Javalin app;
     private final PaginationUtils paginationUtils;
     private volatile boolean isRunning = false;
+    private volatile InetSocketAddress boundAddress;
 
     /**
      * @param mainWindows - The main Jadx window context
      * @param port        - The port to listen on
      */
     public PluginServer(MainWindow mainWindow, int port) {
+        this(mainWindow, port, false);
+    }
+
+    /**
+     * @param mainWindow         - The main Jadx window context
+     * @param port               - The port to listen on
+     * @param remoteAccessEnabled - Bind to all interfaces when remote access is enabled
+     */
+    public PluginServer(MainWindow mainWindow, int port, boolean remoteAccessEnabled) {
         this.mainWindow = mainWindow;
         this.port = port;
+        this.bindHost = remoteAccessEnabled ? "0.0.0.0" : "127.0.0.1";
         this.paginationUtils = new PaginationUtils();
     }
 
@@ -36,6 +53,7 @@ public class PluginServer {
      */
     public void start() {
         try {
+            boundAddress = null;
             // This solves github issue -> #81
             // Close any existing server socket from a previous classloader
             // (e.g. after Reset Code Cache)
@@ -44,6 +62,7 @@ public class PluginServer {
             // Configure and start Javalin
             app = Javalin.create(config -> {
                 config.showJavalinBanner = false;
+                config.jetty.defaultHost = bindHost;
             }).start(port);
 
             // Extract and store the underlying ServerSocketChannel (JDK class) JVM-wide
@@ -58,7 +77,21 @@ public class PluginServer {
             // Log startup success and banner
             logger.info(JadxAIMCPBanner.banner);
             logger.info("// -------------------- JADX AI MCP PLUGIN -------------------- //");
-            logger.info("JADX AI MCP Plugin HTTP Server Started at http://127.0.0.1:" + port + "/");
+            int boundPort = boundAddress == null ? port : boundAddress.getPort();
+            if (boundAddress == null) {
+                logger.warn("JADX AI MCP Plugin HTTP Server started with configured bind {}:{}; actual listener address unavailable",
+                        bindHost, boundPort);
+            } else {
+                String access = boundAddress.getAddress().isAnyLocalAddress()
+                        ? "all interfaces; unauthenticated HTTP"
+                        : "local address only";
+                String actualHost = boundAddress.getAddress().getHostAddress();
+                String displayHost = boundAddress.getAddress() instanceof Inet6Address
+                        ? "[" + actualHost + "]"
+                        : actualHost;
+                logger.info("JADX AI MCP Plugin HTTP Server listening on {}:{} ({})",
+                        displayHost, boundPort, access);
+            }
 
         } catch (Exception e) {
             logger.error("JADX-AI-MCP Plugin Error: Could not start HTTP Server. Exception: " + e.getMessage(), e);
@@ -82,6 +115,7 @@ public class PluginServer {
             } finally {
                 app = null;
                 isRunning = false;
+                boundAddress = null;
             }
         }
     }
@@ -102,8 +136,12 @@ public class PluginServer {
             Object[] connectors = (Object[]) server.getClass().getMethod("getConnectors").invoke(server);
             if (connectors != null && connectors.length > 0) {
                 Object transport = connectors[0].getClass().getMethod("getTransport").invoke(connectors[0]);
-                if (transport instanceof java.nio.channels.ServerSocketChannel) {
+                if (transport instanceof ServerSocketChannel) {
                     System.getProperties().put(JVM_SERVER_KEY, transport);
+                    SocketAddress address = ((ServerSocketChannel) transport).getLocalAddress();
+                    if (address instanceof InetSocketAddress) {
+                        boundAddress = (InetSocketAddress) address;
+                    }
                     logger.debug("JADX-AI-MCP Plugin: Stored ServerSocketChannel for cross-classloader cleanup");
                 }
             }
@@ -151,6 +189,19 @@ public class PluginServer {
         return port;
     }
 
+    public String getBindHost() {
+        InetSocketAddress address = boundAddress;
+        return address == null ? bindHost : address.getAddress().getHostAddress();
+    }
+
+    public boolean isBindAddressVerified() {
+        return boundAddress != null;
+    }
+
+    InetSocketAddress getBoundAddress() {
+        return boundAddress;
+    }
+
     /**
      * Registers all HTTP API endpoints with their route handlers.
      */
@@ -164,6 +215,7 @@ public class PluginServer {
         RefactoringRoutes refactoringRoutes = new RefactoringRoutes(mainWindow);
         DebugRoutes debugRoutes = new DebugRoutes(mainWindow);
         XrefsRoutes xrefsRoutes = new XrefsRoutes(mainWindow);
+        CommentRoutes commentRoutes = new CommentRoutes(mainWindow);
 
         // --- General & Health ---
         app.get("/health", generalRoutes::handleHealth);
@@ -206,6 +258,10 @@ public class PluginServer {
         app.get("/rename-field", refactoringRoutes::handleRenameField);
         app.get("/rename-package", refactoringRoutes::handleRenamePackage);
         app.get("/rename-variable", refactoringRoutes::handleRenameVariable);
+
+        // --- Comments ---
+        app.get("/add-comment", commentRoutes::handleAddComment);
+        app.get("/list-comments", commentRoutes::handleListComments);
 
         // --- Debugging ---
         app.get("/debug/stack-frames", debugRoutes::handleGetStackFrames);

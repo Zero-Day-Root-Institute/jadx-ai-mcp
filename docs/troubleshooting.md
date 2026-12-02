@@ -34,6 +34,32 @@ Before diving deep, check these basics:
     uv run jadx_mcp_server.py --jadx-host IP_ADDRESS --jadx-port 8650
     ```
 
+### WSL: server inside WSL, JADX-GUI on Windows
+The plugin is reachable, but the default connection still fails.
+
+**Cause**: the plugin listens on `127.0.0.1:8650` by default. In WSL2 NAT mode,
+`127.0.0.1` inside WSL is WSL itself, not Windows, so the default `--jadx-host`
+cannot reach the Windows plugin.
+
+In JADX, open **Plugins > JADX AI MCP Server > Allow Remote Access (Unauthenticated)**
+and confirm the warning. This makes the plugin listen on all interfaces. The endpoint
+has no authentication and uses plain HTTP, so enable it only on a trusted, isolated
+network and turn it off when it is no longer needed. Then point the MCP server at the
+Windows host address:
+
+```bash
+# the Windows host address as seen from WSL (the default gateway on NAT setups)
+uv run jadx_mcp_server.py --jadx-host "$(ip route show default | awk '{print $3}')" --jadx-port 8650
+```
+
+**Notes:**
+1.  `--jadx-host` is where the *server* finds the plugin; `--host` is where *clients* find the
+    server. The two are independent.
+2.  Use the Windows machine's own IP if it is fixed. With WSL2 mirrored networking,
+    `127.0.0.1` may already reach the Windows plugin.
+3.  There is no environment variable for this - the host is set with `--jadx-host` /
+    `--jadx-port` at startup.
+
 ### "Port Already in Use"
 **Error**: `BindException: Address already in use`
 
@@ -62,10 +88,11 @@ uv pip install -r requirements.txt
 ```
 
 ### "Python Version Mismatch"
-**Error**: Syntax errors or import errors
+**Error**: install/runtime failure related to Python requirements
 
 **Solution**:
-Ensure Python 3.10+:
+Use Python 3.10+ for both script run and package install modes.
+
 ```bash
 python3 --version
 ```
